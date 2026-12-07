@@ -30,6 +30,8 @@ namespace easyCheckBalance
         public string PayxApiKey { get; set; }
         public string PayxApiSecret { get; set; }
 
+        public AntiAbuseConfig AntiAbuse { get; set; } = new();
+
 
     }
 }

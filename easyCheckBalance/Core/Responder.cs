@@ -2,6 +2,7 @@
 //  Copyright © eDahab. All rights reserved.
 //  ---------------------------------------------------------------------------------
 
+using System.Security.Cryptography;
 using Microsoft.Extensions.Options;
 
 namespace easyCheckBalance.Core
@@ -13,15 +14,22 @@ namespace easyCheckBalance.Core
         private Session _session;
         private readonly Repository _repository;
         private readonly DahabAPI _dahab;
+        private readonly AntiAbuseGuard _guard;
         private const string WrongInput = "[-eDahab Service-]\nCosdigani waa mid khaldan, Fadlan mar kale isku day codsi sax ah.\n*340*1#";
         private const string WrongPin = "[-eDahab Service-]\nLambarka sirta ahi waa khalad.";
         private const string EnterPin = "Geli lambarka sirta ah";
         private const string BalanceMsg = "[-eDahab Service-]\nHaadhaagagu Waa\n";
         private const string AdsMessage = "Wac *101# oo kushubo internet iyo ku hadal";
+        private const string ChallengeMsg = "[-eDahab Service-]\nXaqiijin: si aad u sii wadato, geli lambarkan:\n";
+        private const string ChallengeFailed = "[-eDahab Service-]\nXaqiijintu waa khalad. Fadlan mar kale isku day.";
+        private const string BlockedMsg = "[-eDahab Service-]\nCodsiyo badan ayaa laga diray lambarkaaga. Fadlan isku day {0} daqiiqo kadib.";
+        private const string MenuChallenge = "50";
+        private const string MenuPin = "100";
         private const string AdsMessagePL = "Wac *102# oo kushubo internet iyo ku hadal";
 
-        public Responder(IOptions<Config> options, Repository repository, DahabAPI dahab)
+        public Responder(IOptions<Config> options, Repository repository, DahabAPI dahab, AntiAbuseGuard guard)
         {
+            _guard = guard;
             _config = options.Value;
             _repository = repository;
             _dahab = dahab;
@@ -51,7 +59,15 @@ namespace easyCheckBalance.Core
                 //    return await Task.Run(() => GetResponse(_session.MSISDN, ResponseType.Notification, "Your mobile number is barred or suspended.\nPlease contact customer care 333 or 111"));
                 //}
 
-                _session.CurrentMenu = "100";
+                switch (_guard.OnSessionStart(msisdn))
+                {
+                    case GuardDecision.Blocked:
+                        return Blocked(msisdn);
+                    case GuardDecision.Challenge:
+                        return Challenge(msisdn);
+                }
+
+                _session.CurrentMenu = MenuPin;
                 return GetResponse(msisdn, ResponseType.Prompt, EnterPin);
             }
             _session = _repository.GetSession(msisdn);
@@ -60,7 +76,35 @@ namespace easyCheckBalance.Core
             {
                 return GetResponse(msisdn, ResponseType.Notification, WrongInput);
             }
-            if (_session.CurrentMenu == "100")
+
+            if (_guard.IsBlocked(msisdn, out _))
+            {
+                return Blocked(msisdn);
+            }
+
+            // Machine-speed reply (auto-clicker): record a strike and, unless now blocked, ask for a challenge
+            // instead of using the input. The PIN is NOT sent to the balance API in this case.
+            if (_guard.IsTooFast(msisdn, _session.PromptSentUtc))
+            {
+                return _guard.IsBlocked(msisdn, out _) ? Blocked(msisdn) : Challenge(msisdn);
+            }
+
+            if (_session.CurrentMenu == MenuChallenge)
+            {
+                if ((text ?? "").Trim() == _session.ChallengeCode)
+                {
+                    _session.ChallengeCode = null;
+                    _session.CurrentMenu = MenuPin;
+                    return GetResponse(msisdn, ResponseType.Prompt, EnterPin);
+                }
+
+                _guard.AddStrike(msisdn, "failed challenge");
+                return _guard.IsBlocked(msisdn, out _)
+                    ? Blocked(msisdn)
+                    : GetResponse(msisdn, ResponseType.Notification, ChallengeFailed);
+            }
+
+            if (_session.CurrentMenu == MenuPin)
             {
                 var balanceResponse = await _dahab.GetBalancePayxNew(_session.MSISDN, text);
 
@@ -99,10 +143,25 @@ namespace easyCheckBalance.Core
 
         }
 
+        private Response Challenge(string msisdn)
+        {
+            _session.ChallengeCode = RandomNumberGenerator.GetInt32(10, 100).ToString();
+            _session.CurrentMenu = MenuChallenge;
+            return GetResponse(msisdn, ResponseType.Prompt, ChallengeMsg + _session.ChallengeCode);
+        }
+
+        private Response Blocked(string msisdn)
+        {
+            _guard.IsBlocked(msisdn, out var remaining);
+            var minutes = Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes));
+            return GetResponse(msisdn, ResponseType.Notification, string.Format(BlockedMsg, minutes));
+        }
+
         private Response GetResponse(string msisdn, ResponseType type, string message)
         {
             if (type == ResponseType.Prompt)
             {
+                _session.PromptSentUtc = DateTime.UtcNow;
                 _repository.SaveSession(msisdn, _session);
             }
 

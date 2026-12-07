@@ -101,7 +101,7 @@ namespace easyCheckBalance
                 var response = await responseder.ProcessAsync(message.SourceAddress[3..], message.Text);
                 if (response is null || string.IsNullOrWhiteSpace(response.Text))
                 {
-                    response.Text = "Macasalaama!";
+                    response = new Response { ResponseType = ResponseType.Notification, Text = "Macasalaama!" };
                 }
 
                 reply.Text = response.Text;
