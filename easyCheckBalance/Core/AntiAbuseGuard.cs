@@ -17,7 +17,7 @@ namespace easyCheckBalance.Core
 
     /// <summary>
     /// Detects auto-clicker / scripted USSD usage per MSISDN using rate limits,
-    /// human reaction-time checks and strikes, and blocks abusive numbers for a while.
+    /// human reaction-time checks and strikes, and blocks abusive numbers with escalating durations.
     /// Registered as a singleton; state is in memory (resets when the service restarts).
     /// </summary>
     public class AntiAbuseGuard
@@ -25,28 +25,33 @@ namespace easyCheckBalance.Core
         private class Tracker
         {
             public readonly object Lock = new();
-            public readonly Queue<DateTime> Sessions = new();
-            public readonly Queue<DateTime> Strikes = new();
+            public readonly List<DateTime> Sessions = new();
+            public readonly List<DateTime> Strikes = new();
             public DateTime BlockedUntil = DateTime.MinValue;
+            public DateTime LastBlockAt = DateTime.MinValue;
+            public int Offenses;
             public DateTime LastSeen = DateTime.UtcNow;
         }
 
         private readonly ConcurrentDictionary<string, Tracker> _trackers = new();
         private readonly AntiAbuseConfig _cfg;
         private readonly HashSet<string> _whitelist;
+        private readonly HashSet<string> _blocklist;
         private readonly ILogger<AntiAbuseGuard> _logger;
+        private readonly BlacklistStore _dbBlacklist;
         private DateTime _lastCleanup = DateTime.UtcNow;
 
-        public AntiAbuseGuard(IOptions<Config> options, ILogger<AntiAbuseGuard> logger)
+        public AntiAbuseGuard(IOptions<Config> options, ILogger<AntiAbuseGuard> logger, BlacklistStore dbBlacklist)
         {
+            _dbBlacklist = dbBlacklist;
             _cfg = options.Value.AntiAbuse ?? new AntiAbuseConfig();
             _logger = logger;
-            _whitelist = new HashSet<string>(
-                (_cfg.Whitelist ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(Key));
+            _whitelist = ParseList(_cfg.Whitelist);
+            _blocklist = ParseList(_cfg.Blocklist);
         }
 
-        public int MinHumanResponseMs => _cfg.MinHumanResponseMs;
+        private static HashSet<string> ParseList(string value) =>
+            new((value ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Key));
 
         private bool Exempt(string msisdn) => !_cfg.Enabled || _whitelist.Contains(Key(msisdn));
 
@@ -64,18 +69,28 @@ namespace easyCheckBalance.Core
             return t;
         }
 
-        private static void Prune(Queue<DateTime> q, DateTime olderThan)
+        /// <summary>True if the number is on the configured permanent blocklist.</summary>
+        public bool IsBlocklisted(string msisdn)
         {
-            while (q.Count > 0 && q.Peek() < olderThan)
+            if (!_cfg.Enabled)
             {
-                q.Dequeue();
+                return false;
             }
+
+            var key = Key(msisdn);
+            return _blocklist.Contains(key) || _dbBlacklist.Contains(key);
         }
 
         /// <summary>Returns true if the number is blocked; remaining = time left on the block.</summary>
         public bool IsBlocked(string msisdn, out TimeSpan remaining)
         {
             remaining = TimeSpan.Zero;
+            if (IsBlocklisted(msisdn))
+            {
+                remaining = TimeSpan.MaxValue;
+                return true;
+            }
+
             if (Exempt(msisdn) || !_trackers.TryGetValue(Key(msisdn), out var t))
             {
                 return false;
@@ -97,6 +112,11 @@ namespace easyCheckBalance.Core
         /// <summary>Call when a new session starts (*340*1#).</summary>
         public GuardDecision OnSessionStart(string msisdn)
         {
+            if (IsBlocklisted(msisdn))
+            {
+                return GuardDecision.Blocked;
+            }
+
             if (Exempt(msisdn))
             {
                 return GuardDecision.Allow;
@@ -113,9 +133,9 @@ namespace easyCheckBalance.Core
                     return GuardDecision.Blocked;
                 }
 
-                Prune(t.Sessions, now.AddDays(-1));
-                Prune(t.Strikes, now.AddMinutes(-_cfg.StrikeWindowMinutes));
-                t.Sessions.Enqueue(now);
+                t.Sessions.RemoveAll(x => x < now.AddDays(-1));
+                t.Strikes.RemoveAll(x => x < now.AddMinutes(-_cfg.StrikeWindowMinutes));
+                t.Sessions.Add(now);
 
                 var lastMinute = t.Sessions.Count(x => x > now.AddMinutes(-1));
                 var lastHour = t.Sessions.Count(x => x > now.AddHours(-1));
@@ -133,10 +153,31 @@ namespace easyCheckBalance.Core
                 }
 
                 var suspicious = t.Strikes.Count > 0
+                                 || t.Offenses > 0
                                  || lastMinute >= Math.Max(2, _cfg.MaxSessionsPerMinute)
                                  || lastHour > _cfg.MaxSessionsPerHour / 2;
 
                 return _cfg.ChallengeWhenSuspicious && suspicious ? GuardDecision.Challenge : GuardDecision.Allow;
+            }
+        }
+
+        /// <summary>
+        /// Call when a session failed because of a system error (e.g. PayX down), so customer retries
+        /// during an outage do not count towards the rate limits.
+        /// </summary>
+        public void RefundSession(string msisdn)
+        {
+            if (Exempt(msisdn) || !_trackers.TryGetValue(Key(msisdn), out var t))
+            {
+                return;
+            }
+
+            lock (t.Lock)
+            {
+                if (t.Sessions.Count > 0)
+                {
+                    t.Sessions.RemoveAt(t.Sessions.Count - 1);
+                }
             }
         }
 
@@ -175,8 +216,8 @@ namespace easyCheckBalance.Core
             var t = Get(msisdn);
             lock (t.Lock)
             {
-                Prune(t.Strikes, now.AddMinutes(-_cfg.StrikeWindowMinutes));
-                t.Strikes.Enqueue(now);
+                t.Strikes.RemoveAll(x => x < now.AddMinutes(-_cfg.StrikeWindowMinutes));
+                t.Strikes.Add(now);
                 _logger.LogWarning("Auto-clicker strike {Count}/{Max} for {Msisdn}: {Reason}",
                     t.Strikes.Count, _cfg.StrikesBeforeBlock, msisdn, reason);
 
@@ -189,13 +230,29 @@ namespace easyCheckBalance.Core
 
         private void BlockLocked(Tracker t, string msisdn, DateTime now, string reason)
         {
-            t.BlockedUntil = now.AddMinutes(_cfg.BlockMinutes);
+            if (now - t.LastBlockAt > TimeSpan.FromHours(_cfg.RepeatOffenderWindowHours))
+            {
+                t.Offenses = 0;
+            }
+
+            t.Offenses++;
+            t.LastBlockAt = now;
+
+            var minutes = (double)_cfg.BlockMinutes;
+            for (var i = 1; i < t.Offenses && minutes < _cfg.MaxBlockMinutes; i++)
+            {
+                minutes *= Math.Max(1, _cfg.BlockEscalationFactor);
+            }
+
+            minutes = Math.Min(minutes, Math.Max(_cfg.BlockMinutes, _cfg.MaxBlockMinutes));
+
+            t.BlockedUntil = now.AddMinutes(minutes);
             t.Strikes.Clear();
-            _logger.LogWarning("Blocked {Msisdn} for {Minutes} min (suspected auto-clicker): {Reason}",
-                msisdn, _cfg.BlockMinutes, reason);
+            _logger.LogWarning("Blocked {Msisdn} for {Minutes} min (offense {Offense}, suspected auto-clicker): {Reason}",
+                msisdn, minutes, t.Offenses, reason);
         }
 
-        // Drop numbers not seen for a day so memory does not grow forever.
+        // Drop numbers not seen for longer than the repeat-offender window so memory does not grow forever.
         private void Cleanup()
         {
             var now = DateTime.UtcNow;
@@ -205,9 +262,10 @@ namespace easyCheckBalance.Core
             }
 
             _lastCleanup = now;
+            var keepFor = TimeSpan.FromHours(Math.Max(24, _cfg.RepeatOffenderWindowHours));
             foreach (var kv in _trackers)
             {
-                if (kv.Value.LastSeen < now.AddDays(-1) && kv.Value.BlockedUntil < now)
+                if (now - kv.Value.LastSeen > keepFor && kv.Value.BlockedUntil < now)
                 {
                     _trackers.TryRemove(kv.Key, out _);
                 }

@@ -17,5 +17,8 @@ namespace easyCheckBalance.Core
 
         // Random code the user must type back when challenged.
         public string ChallengeCode { get; set; }
+
+        // A customer who types their PIN at the challenge gets one more try without a strike.
+        public bool ChallengeGraceUsed { get; set; }
     }
 }

@@ -30,6 +30,9 @@ namespace easyCheckBalance
         public string PayxApiKey { get; set; }
         public string PayxApiSecret { get; set; }
 
+        // Max seconds to wait for the PayX API before telling the customer the service is unavailable.
+        public int PayxTimeoutSeconds { get; set; } = 8;
+
         public AntiAbuseConfig AntiAbuse { get; set; } = new();
 
 

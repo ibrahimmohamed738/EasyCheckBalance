@@ -54,8 +54,9 @@ namespace easyCheckBalance
 
         private void Client_MessageSent(object sender, MessageEventArgs e)
         {
-            _logger.LogInformation($"Sent a message: {e.ShortMessage?.DestinationAddress} at: {DateTime.Now}");
-            _logger.LogInformation($"Message: {System.Text.Json.JsonSerializer.Serialize(e.ShortMessage)}");
+            // Debug level: these two lines were ~60% of the log file. Enable Debug in Serilog to see them.
+            _logger.LogDebug("Sent a message: {Destination}", e.ShortMessage?.DestinationAddress);
+            _logger.LogDebug("Message: {Message}", System.Text.Json.JsonSerializer.Serialize(e.ShortMessage));
         }
 
         private void Client_ConnectionStateChanged(object sender, ConnectionStateChangedEventArgs e)
@@ -128,7 +129,9 @@ namespace easyCheckBalance
 
             try
             {
-                _logger.LogInformation($"Replying with: {reply.Text} to {reply.DestinationAddress}");
+                // Don't write customer balances to the log.
+                var logText = reply.Text?.Contains("Haadhaagagu") == true ? "[balance]" : reply.Text;
+                _logger.LogInformation("Replying with: {Text} to {Destination}", logText, reply.DestinationAddress);
                 client.SendMessage(reply, 500);
                 return;
             }

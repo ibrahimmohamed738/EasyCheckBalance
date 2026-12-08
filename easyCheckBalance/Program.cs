@@ -20,6 +20,8 @@ var host = Host.CreateDefaultBuilder(args)
     .ConfigureServices((hostContext, services) =>
     {
         services.AddHttpClient<DahabAPI>();
+        services.AddSingleton<BlacklistStore>();
+        services.AddHostedService<BlacklistRefresher>();
         services.AddSingleton<AntiAbuseGuard>();
         services.AddTransient<Responder>();
         services.AddTransient<Repository>();

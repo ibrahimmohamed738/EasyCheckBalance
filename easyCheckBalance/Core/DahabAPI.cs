@@ -21,7 +21,15 @@ namespace easyCheckBalance.Core
             _client = client;
             _configuration = configuration;
             _config = options.Value;
+
+            if (_config.PayxTimeoutSeconds > 0)
+            {
+                _client.Timeout = TimeSpan.FromSeconds(_config.PayxTimeoutSeconds);
+            }
         }
+
+        public const string ServiceUnavailableMessage =
+            "[-eDahab Service-]\nAdeegga hadda lama heli karo. Fadlan isku day dhowr daqiiqo kadib.";
 
         public async Task<string> GetToken()
         {
@@ -435,10 +443,13 @@ namespace easyCheckBalance.Core
                         response.StatusCode,
                         json);
 
+                    var systemError = (int)response.StatusCode >= 500;
+
                     return new DahabResponse<CheckBalanceData>
                     {
                         Success = false,
-                        Message = message,
+                        Message = systemError ? ServiceUnavailableMessage : message,
+                        IsSystemError = systemError,
                         Data = null
                     };
                 }
@@ -504,7 +515,7 @@ namespace easyCheckBalance.Core
                     Data = balanceData
                 };
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 _logger.LogWarning(
                     "Balance request cancelled for {Msisdn}.",
@@ -513,21 +524,40 @@ namespace easyCheckBalance.Core
                 return new DahabResponse<CheckBalanceData>
                 {
                     Success = false,
-                    Message = "Request cancelled.",
+                    Message = ServiceUnavailableMessage,
+                    IsSystemError = true,
                     Data = null
                 };
             }
-            catch (Exception ex)
+            catch (TaskCanceledException)
             {
+                // HttpClient timeout (PayxTimeoutSeconds) - PayX did not answer in time.
                 _logger.LogError(
-                    ex,
-                    "Error calling PayX Balance API for {Msisdn}.",
+                    "PayX Balance API timed out after {Seconds}s for {Msisdn}.",
+                    _client.Timeout.TotalSeconds,
                     msisdn);
 
                 return new DahabResponse<CheckBalanceData>
                 {
                     Success = false,
-                    Message = "Cosdigani waa mid khaldan, Fadlan mar kale isku day codsi sax ah",
+                    Message = ServiceUnavailableMessage,
+                    IsSystemError = true,
+                    Data = null
+                };
+            }
+            catch (Exception ex)
+            {
+                // Log only the message (not the full stack trace) - during an outage this fires for every request.
+                _logger.LogError(
+                    "Error calling PayX Balance API for {Msisdn}: {Error}",
+                    msisdn,
+                    ex.InnerException?.Message ?? ex.Message);
+
+                return new DahabResponse<CheckBalanceData>
+                {
+                    Success = false,
+                    Message = ServiceUnavailableMessage,
+                    IsSystemError = true,
                     Data = null
                 };
             }
