@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using easyCheckBalance;
 using easyCheckBalance.Core;
+using easyCheckBalance.Models;
 using JamaaTech.Smpp.Net.Client;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -16,26 +17,20 @@ namespace easyCheckBalance
         private readonly ILogger<Worker> _logger;
         private readonly IServiceProvider _provider;
         private readonly Config _config;
-        private readonly SmppClient _client = new();
+        private readonly SmppAccountRepository _accounts;
+
+        // One SMPP client per active row of dbo.SmppAccounts. All are connected at the same time
+        // (active-active): a message is answered on the server it came from.
+        private readonly List<SmppClient> _clients = new();
 
         [Obsolete]
-        public Worker(ILogger<Worker> logger, IOptions<Config> options, IServiceProvider provider)
+        public Worker(ILogger<Worker> logger, IOptions<Config> options, IServiceProvider provider,
+            SmppAccountRepository accounts)
         {
             _logger = logger;
             _provider = provider;
             _config = options.Value;
-
-            _client.Properties.Host = _config.IPAddress;
-            _client.Properties.DefaultEncoding = JamaaTech.Smpp.Net.Lib.DataCoding.SMSCDefault;
-            _client.Properties.DefaultServiceType = "USSD";
-            _client.Properties.Port = _config.Port;
-            _client.Properties.SystemID = _config.Username;
-            _client.Properties.Password = _config.Password;
-            _client.Properties.InterfaceVersion = JamaaTech.Smpp.Net.Lib.InterfaceVersion.v34;
-            _client.AutoReconnectDelay = 1000;
-            _client.ConnectionStateChanged += Client_ConnectionStateChanged;
-            _client.MessageSent += Client_MessageSent;
-            _client.MessageReceived += Client_MessageReceivedAsync;
+            _accounts = accounts;
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -46,31 +41,130 @@ namespace easyCheckBalance
 
         public override async Task StartAsync(CancellationToken cancellationToken)
         {
+            var accounts = await _accounts.GetAccountsAsync(cancellationToken);
+            if (accounts.Count == 0)
+            {
+                _logger.LogCritical("No SMPP accounts configured (database and appsettings are empty).");
+                return;
+            }
 
-            _client.Start();
+            foreach (var account in accounts)
+            {
+                var client = CreateClient(account);
+                _clients.Add(client);
+                _logger.LogInformation("Starting SMPP connection {Name} as {Username}", client.Name, account.Username);
+                client.Start();
+            }
 
             await Task.Delay(500, cancellationToken);
+        }
+
+        public override async Task StopAsync(CancellationToken cancellationToken)
+        {
+            foreach (var client in _clients)
+            {
+                try
+                {
+                    client.Shutdown();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning("Error shutting down SMPP connection {Name}: {Error}", client.Name, ex.Message);
+                }
+            }
+
+            await base.StopAsync(cancellationToken);
+        }
+
+        [Obsolete]
+        private SmppClient CreateClient(SmppAccount account)
+        {
+            var client = new SmppClient { Name = account.ToString() };
+            client.Properties.Host = account.IPAddress;
+            client.Properties.DefaultEncoding = JamaaTech.Smpp.Net.Lib.DataCoding.SMSCDefault;
+            client.Properties.DefaultServiceType = "USSD";
+            client.Properties.Port = account.Port;
+            client.Properties.SystemID = account.Username;
+            client.Properties.Password = account.Password;
+            client.Properties.InterfaceVersion = JamaaTech.Smpp.Net.Lib.InterfaceVersion.v34;
+            client.AutoReconnectDelay = 1000;
+            client.ConnectionStateChanged += Client_ConnectionStateChanged;
+            client.MessageSent += Client_MessageSent;
+            client.MessageReceived += Client_MessageReceivedAsync;
+            return client;
         }
 
         private void Client_MessageSent(object sender, MessageEventArgs e)
         {
             // Debug level: these two lines were ~60% of the log file. Enable Debug in Serilog to see them.
-            _logger.LogDebug("Sent a message: {Destination}", e.ShortMessage?.DestinationAddress);
+            _logger.LogDebug("Sent a message: {Destination} via {Server}", e.ShortMessage?.DestinationAddress, (sender as SmppClient)?.Name);
             _logger.LogDebug("Message: {Message}", System.Text.Json.JsonSerializer.Serialize(e.ShortMessage));
         }
 
         private void Client_ConnectionStateChanged(object sender, ConnectionStateChangedEventArgs e)
         {
-            _logger.LogInformation($"Connection state changed: {e.PreviousState} {e.CurrentState}");
+            var name = (sender as SmppClient)?.Name;
+            if (e.CurrentState == SmppConnectionState.Connected)
+            {
+                _logger.LogInformation("Connection state changed: {Server} {Previous} {Current}", name, e.PreviousState, e.CurrentState);
+            }
+            else
+            {
+                _logger.LogWarning("Connection state changed: {Server} {Previous} {Current} ({Connected}/{Total} servers connected)",
+                    name, e.PreviousState, e.CurrentState,
+                    _clients.Count(c => c.ConnectionState == SmppConnectionState.Connected), _clients.Count);
+            }
         }
 
         [Obsolete]
         private async void Client_MessageReceivedAsync(object sender, MessageEventArgs e)
         {
-            var client = sender as SmppClient ?? _client;
+            try
+            {
+                var client = sender as SmppClient ?? _clients.FirstOrDefault();
+                var message = e.ShortMessage as TextMessage;
+                if (client is null || message is null)
+                {
+                    return;
+                }
 
-            var message = e.ShortMessage as TextMessage;
-            await ProcessAsync(client, message);
+                await ProcessAsync(client, message);
+            }
+            catch (Exception ex)
+            {
+                // async void: an unhandled exception here would crash the whole service.
+                _logger.LogError("Unhandled error processing message: {Error}", ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Reply on the server the request came from; if that send fails, try the other connected servers.
+        /// </summary>
+        [Obsolete]
+        private void Send(SmppClient preferred, TextMessage reply, int timeout)
+        {
+            try
+            {
+                preferred.SendMessage(reply, timeout);
+            }
+            catch (Exception ex)
+            {
+                foreach (var other in _clients.Where(c => c != preferred && c.ConnectionState == SmppConnectionState.Connected))
+                {
+                    try
+                    {
+                        _logger.LogWarning("Send via {Failed} failed ({Error}); retrying via {Other}", preferred.Name, ex.Message, other.Name);
+                        other.SendMessage(reply, timeout);
+                        return;
+                    }
+                    catch
+                    {
+                        // try the next server
+                    }
+                }
+
+                throw;
+            }
         }
 
         [Obsolete]
@@ -92,7 +186,7 @@ namespace easyCheckBalance
             if (_config.IsLimited && !_config.AllowList.Contains(message.SourceAddress))
             {
                 reply.Text = "Macmiil, adeeggan hadda shaqo ayaa ka socota, fadlan maalin kale isku day. Mahadsanid! :)";
-                _client.SendMessage(reply, 200);
+                Send(client, reply, 200);
                 return;
             }
 
@@ -132,7 +226,7 @@ namespace easyCheckBalance
                 // Don't write customer balances to the log.
                 var logText = reply.Text?.Contains("Haadhaagagu") == true ? "[balance]" : reply.Text;
                 _logger.LogInformation("Replying with: {Text} to {Destination}", logText, reply.DestinationAddress);
-                client.SendMessage(reply, 500);
+                Send(client, reply, 500);
                 return;
             }
             catch (Exception ex) when (ex is JamaaTech.Smpp.Net.Lib.SmppException smppException)
@@ -146,7 +240,14 @@ namespace easyCheckBalance
 
             // If we run this far, something is wrong.
             reply.Text = "Waanu ka xunnahay, qalad ayaa dhacay, fadlan mar kale isku day. :(";
-            client.SendMessage(reply, 5);
+            try
+            {
+                Send(client, reply, 5);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError("Could not send error reply to {Destination}: {Error}", reply.DestinationAddress, ex.Message);
+            }
         }
     }
 

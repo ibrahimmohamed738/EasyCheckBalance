@@ -20,6 +20,7 @@ var host = Host.CreateDefaultBuilder(args)
     .ConfigureServices((hostContext, services) =>
     {
         services.AddHttpClient<DahabAPI>();
+        services.AddSingleton<SmppAccountRepository>();
         services.AddSingleton<BlacklistStore>();
         services.AddHostedService<BlacklistRefresher>();
         services.AddSingleton<AntiAbuseGuard>();
