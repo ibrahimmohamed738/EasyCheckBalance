@@ -163,7 +163,7 @@ namespace easyCheckBalance.Core
                         // Our fault (PayX down / timeout): don't let customer retries count as abuse.
                         _guard.RefundSession(msisdn);
                     }
-                    else if (balanceResponse.Message?.Contains("blocked", StringComparison.OrdinalIgnoreCase) == true)
+                    else if (balanceResponse.Message?.Contains("been blocked", StringComparison.OrdinalIgnoreCase) == true)
                     {
                         // PIN account is locked; repeated tries (seen from scripts) count as strikes.
                         _guard.AddStrike(msisdn, "retry on locked account");

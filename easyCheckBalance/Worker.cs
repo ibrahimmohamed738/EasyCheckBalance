@@ -52,7 +52,7 @@ namespace easyCheckBalance
             {
                 var client = CreateClient(account);
                 _clients.Add(client);
-                _logger.LogInformation("Starting SMPP connection {Name} as {Username}", client.Name, account.Username);
+                _logger.LogInformation("Starting SMPP connection {Name} as {SystemId}", client.Name, account.Username);
                 client.Start();
             }
 
@@ -104,15 +104,17 @@ namespace easyCheckBalance
         private void Client_ConnectionStateChanged(object sender, ConnectionStateChangedEventArgs e)
         {
             var name = (sender as SmppClient)?.Name;
-            if (e.CurrentState == SmppConnectionState.Connected)
+            var connected = _clients.Count(c => c.ConnectionState == SmppConnectionState.Connected);
+            if (e.CurrentState == SmppConnectionState.Closed && e.PreviousState == SmppConnectionState.Connected)
             {
-                _logger.LogInformation("Connection state changed: {Server} {Previous} {Current}", name, e.PreviousState, e.CurrentState);
+                // A server we were connected to went down.
+                _logger.LogWarning("Connection state changed: {Server} {Previous} {Current} ({Connected}/{Total} servers connected)",
+                    name, e.PreviousState.ToString(), e.CurrentState.ToString(), connected, _clients.Count);
             }
             else
             {
-                _logger.LogWarning("Connection state changed: {Server} {Previous} {Current} ({Connected}/{Total} servers connected)",
-                    name, e.PreviousState, e.CurrentState,
-                    _clients.Count(c => c.ConnectionState == SmppConnectionState.Connected), _clients.Count);
+                _logger.LogInformation("Connection state changed: {Server} {Previous} {Current} ({Connected}/{Total} servers connected)",
+                    name, e.PreviousState.ToString(), e.CurrentState.ToString(), connected, _clients.Count);
             }
         }
 
@@ -225,7 +227,7 @@ namespace easyCheckBalance
             {
                 // Don't write customer balances to the log.
                 var logText = reply.Text?.Contains("Haadhaagagu") == true ? "[balance]" : reply.Text;
-                _logger.LogInformation("Replying with: {Text} to {Destination}", logText, reply.DestinationAddress);
+                _logger.LogInformation("Replying with: {Text} to {Destination} via {Server}", logText, reply.DestinationAddress, client.Name);
                 Send(client, reply, 500);
                 return;
             }
