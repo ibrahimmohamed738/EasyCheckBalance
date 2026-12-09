@@ -31,4 +31,12 @@ var host = Host.CreateDefaultBuilder(args)
     })
     .Build();
 
-host.Run();
+try
+{
+    host.Run();
+}
+finally
+{
+    // Send any log events still buffered for Seq/file before the process exits.
+    Log.CloseAndFlush();
+}
