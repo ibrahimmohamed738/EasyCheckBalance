@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using easyCheckBalance;
@@ -18,6 +19,7 @@ namespace easyCheckBalance
         private readonly IServiceProvider _provider;
         private readonly Config _config;
         private readonly SmppAccountRepository _accounts;
+        private readonly StatisticsRecorder _stats;
 
         // One SMPP client per active row of dbo.SmppAccounts. All are connected at the same time
         // (active-active): a message is answered on the server it came from.
@@ -25,8 +27,9 @@ namespace easyCheckBalance
 
         [Obsolete]
         public Worker(ILogger<Worker> logger, IOptions<Config> options, IServiceProvider provider,
-            SmppAccountRepository accounts)
+            SmppAccountRepository accounts, StatisticsRecorder stats)
         {
+            _stats = stats;
             _logger = logger;
             _provider = provider;
             _config = options.Value;
@@ -105,6 +108,15 @@ namespace easyCheckBalance
         {
             var name = (sender as SmppClient)?.Name;
             var connected = _clients.Count(c => c.ConnectionState == SmppConnectionState.Connected);
+            _stats.Record(new SmppConnectionEvent
+            {
+                AtUtc = DateTime.UtcNow,
+                Server = name,
+                PreviousState = e.PreviousState.ToString(),
+                CurrentState = e.CurrentState.ToString(),
+                ConnectedServers = connected,
+                TotalServers = _clients.Count
+            });
             if (e.CurrentState == SmppConnectionState.Closed && e.PreviousState == SmppConnectionState.Connected)
             {
                 // A server we were connected to went down.
@@ -177,6 +189,9 @@ namespace easyCheckBalance
                 return;
             }
 
+            var timer = Stopwatch.StartNew();
+            Response response = null;
+
             var reply = new TextMessage
             {
                 DestinationAddress = message.SourceAddress,
@@ -189,16 +204,23 @@ namespace easyCheckBalance
             {
                 reply.Text = "Macmiil, adeeggan hadda shaqo ayaa ka socota, fadlan maalin kale isku day. Mahadsanid! :)";
                 Send(client, reply, 200);
+                RecordSession(message, client, null, timer, SessionOutcome.Maintenance);
                 return;
             }
 
             try
             {
                 var responseder = _provider.GetRequiredService<Responder>();
-                var response = await responseder.ProcessAsync(message.SourceAddress[3..], message.Text);
+                response = await responseder.ProcessAsync(message.SourceAddress[3..], message.Text, client.Name);
                 if (response is null || string.IsNullOrWhiteSpace(response.Text))
                 {
-                    response = new Response { ResponseType = ResponseType.Notification, Text = "Macasalaama!" };
+                    response = new Response
+                    {
+                        ResponseType = ResponseType.Notification,
+                        Text = "Macasalaama!",
+                        Outcome = SessionOutcome.Error,
+                        Detail = "empty response"
+                    };
                 }
 
                 reply.Text = response.Text;
@@ -214,6 +236,7 @@ namespace easyCheckBalance
             catch (Exception ex) when (ex is TypeInitializationException exception)
             {
                 _logger.LogError($"Inner exception: {exception.InnerException.Message} -- {exception.InnerException.StackTrace}");
+                response = new Response { ResponseType = ResponseType.Notification, Outcome = SessionOutcome.Error, Detail = exception.InnerException?.Message };
             }
             catch (Exception ex)
             {
@@ -221,6 +244,7 @@ namespace easyCheckBalance
                 _logger.LogError("Exception when contacting Soap Service: {0} -- {1}", ex.Message, ex.StackTrace);
 
                 reply.Text = "Waanu ka xunnahay, qalad ayaa dhacay, fadlan mar kale isku day. :(";
+                response = new Response { ResponseType = ResponseType.Notification, Outcome = SessionOutcome.Error, Detail = ex.Message };
             }
 
             try
@@ -229,6 +253,7 @@ namespace easyCheckBalance
                 var logText = reply.Text?.Contains("Haadhaagagu") == true ? "[balance]" : reply.Text;
                 _logger.LogInformation("Replying with: {Text} to {Destination} via {Server}", logText, reply.DestinationAddress, client.Name);
                 Send(client, reply, 500);
+                RecordSession(message, client, response, timer);
                 return;
             }
             catch (Exception ex) when (ex is JamaaTech.Smpp.Net.Lib.SmppException smppException)
@@ -250,6 +275,40 @@ namespace easyCheckBalance
             {
                 _logger.LogError("Could not send error reply to {Destination}: {Error}", reply.DestinationAddress, ex.Message);
             }
+
+            RecordSession(message, client, response, timer, SessionOutcome.Error, "reply could not be sent");
+        }
+
+        /// <summary>
+        /// Records the session for statistics when it ended with this message (a notification).
+        /// Prompts (session continues) are not recorded; unanswered prompts are recorded later as "Abandoned".
+        /// </summary>
+        private void RecordSession(TextMessage message, SmppClient client, Response response, Stopwatch timer,
+            string outcome = null, string detail = null)
+        {
+            if (outcome is null && response?.ResponseType == ResponseType.Prompt)
+            {
+                return;
+            }
+
+            var session = response?.Session;
+            var now = DateTime.UtcNow;
+            _stats.Record(new SessionRecord
+            {
+                StartedAtUtc = session is not null && session.StartedUtc != default ? session.StartedUtc : now,
+                EndedAtUtc = now,
+                Msisdn = SessionRecord.FullMsisdn(message.SourceAddress),
+                EntryCode = session?.EntryCode,
+                Server = session?.Server ?? client.Name,
+                Outcome = outcome ?? response?.Outcome ?? SessionOutcome.Error,
+                Detail = detail ?? response?.Detail,
+                Challenged = session?.Challenged ?? false,
+                ChallengePassed = session?.ChallengePassed ?? false,
+                TooFastReplies = session?.TooFastReplies ?? 0,
+                PinEntryMs = session?.PinEntryMs,
+                PayxMs = session?.PayxMs,
+                ProcessingMs = (int)timer.ElapsedMilliseconds
+            });
         }
     }
 

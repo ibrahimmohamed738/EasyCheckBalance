@@ -20,5 +20,15 @@ namespace easyCheckBalance.Core
 
         // A customer who types their PIN at the challenge gets one more try without a strike.
         public bool ChallengeGraceUsed { get; set; }
+
+        // ----- Statistics (dbo.UssdSessions) -----
+        public DateTime StartedUtc { get; set; }
+        public string EntryCode { get; set; }
+        public string Server { get; set; }
+        public bool Challenged { get; set; }
+        public bool ChallengePassed { get; set; }
+        public int TooFastReplies { get; set; }
+        public int? PinEntryMs { get; set; }
+        public int? PayxMs { get; set; }
     }
 }

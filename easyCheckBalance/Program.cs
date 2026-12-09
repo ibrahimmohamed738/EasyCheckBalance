@@ -27,6 +27,9 @@ var host = Host.CreateDefaultBuilder(args)
     {
         services.AddHttpClient<DahabAPI>();
         services.AddSingleton<SmppAccountRepository>();
+        services.AddSingleton<StatisticsRecorder>();
+        services.AddHostedService<StatisticsWriter>();
+        services.AddHostedService<SessionSweeper>();
         services.AddSingleton<BlacklistStore>();
         services.AddHostedService<BlacklistRefresher>();
         services.AddSingleton<AntiAbuseGuard>();

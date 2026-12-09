@@ -35,6 +35,8 @@ namespace easyCheckBalance
 
         public AntiAbuseConfig AntiAbuse { get; set; } = new();
 
+        public StatisticsConfig Statistics { get; set; } = new();
+
 
     }
 }

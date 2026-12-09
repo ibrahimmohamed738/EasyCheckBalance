@@ -2,7 +2,9 @@
 //  Copyright © eDahab. All rights reserved.
 //  ---------------------------------------------------------------------------------
 
+using System.Diagnostics;
 using System.Security.Cryptography;
+using easyCheckBalance.Models;
 using Microsoft.Extensions.Options;
 
 namespace easyCheckBalance.Core
@@ -39,7 +41,7 @@ namespace easyCheckBalance.Core
             _dahab = dahab;
         }
 
-        public async Task<Response> ProcessAsync(string msisdn, string text)
+        public async Task<Response> ProcessAsync(string msisdn, string text, string server = null)
         {
             await Task.CompletedTask;
 
@@ -59,6 +61,9 @@ namespace easyCheckBalance.Core
                 {
                     MSISDN = NormalizePhone(msisdn),
                     CurrentMenu = "0",
+                    StartedUtc = DateTime.UtcNow,
+                    EntryCode = "*" + string.Join("*", result) + "#",
+                    Server = server,
                     //EdahabUser = await _dahab.GetUserInfo(msisdn)
                 };
                 //if (_session.EdahabUser is null)
@@ -86,8 +91,10 @@ namespace easyCheckBalance.Core
 
             if (_session is null)
             {
-                return GetResponse(msisdn, ResponseType.Notification, WrongInput);
+                return Finish(msisdn, SessionOutcome.InvalidRequest, WrongInput, "reply without an active session");
             }
+
+            _session.Server ??= server;
 
             if (_guard.IsBlocked(msisdn, out _))
             {
@@ -98,6 +105,7 @@ namespace easyCheckBalance.Core
             // instead of using the input. The PIN is NOT sent to the balance API in this case.
             if (_guard.IsTooFast(msisdn, _session.PromptSentUtc))
             {
+                _session.TooFastReplies++;
                 return _guard.IsBlocked(msisdn, out _) ? Blocked(msisdn) : Challenge(msisdn);
             }
 
@@ -106,6 +114,7 @@ namespace easyCheckBalance.Core
                 var answer = (text ?? "").Trim();
                 if (answer == _session.ChallengeCode)
                 {
+                    _session.ChallengePassed = true;
                     _session.ChallengeCode = null;
                     _session.CurrentMenu = MenuPin;
                     return GetResponse(msisdn, ResponseType.Prompt, EnterPin);
@@ -126,20 +135,23 @@ namespace easyCheckBalance.Core
                 _guard.AddStrike(msisdn, "failed challenge");
                 return _guard.IsBlocked(msisdn, out _)
                     ? Blocked(msisdn)
-                    : GetResponse(msisdn, ResponseType.Notification, ChallengeFailed);
+                    : Finish(msisdn, SessionOutcome.ChallengeFailed, ChallengeFailed, looksLikePin ? "PIN typed again" : null);
             }
 
             if (_session.CurrentMenu == MenuPin)
             {
+                _session.PinEntryMs = (int)Math.Min(int.MaxValue, (DateTime.UtcNow - _session.PromptSentUtc).TotalMilliseconds);
+                var payxTimer = Stopwatch.StartNew();
                 var balanceResponse = await _dahab.GetBalancePayxNew(_session.MSISDN, text);
+                _session.PayxMs = (int)payxTimer.ElapsedMilliseconds;
 
                 if (balanceResponse.Success)
                 {
                     if (_session.MSISDN.StartsWith("65"))
                     {
-                        return GetResponse(
+                        return Finish(
                             msisdn,
-                            ResponseType.Notification,
+                            SessionOutcome.BalanceShown,
                             BalanceMsg +
                             $"Dollar: ${balanceResponse.Data.Dollar.Balance:N2}\n" +
                             $"Shilling: {balanceResponse.Data.Shl.Balance:N0}\n" +
@@ -148,9 +160,9 @@ namespace easyCheckBalance.Core
                             AdsMessage);
                     }
                     else
-                        return GetResponse(
+                        return Finish(
                             msisdn,
-                            ResponseType.Notification,
+                            SessionOutcome.BalanceShown,
                             BalanceMsg +
                             $"Dollar: ${balanceResponse.Data.Dollar.Balance:N2}\n" +
                             $"USD Frozen: ${balanceResponse.Data.Dollar.FrBalance:N2}\n" +
@@ -169,18 +181,19 @@ namespace easyCheckBalance.Core
                         _guard.AddStrike(msisdn, "retry on locked account");
                     }
 
-                    return GetResponse(msisdn, ResponseType.Notification, balanceResponse.Message);
+                    return Finish(msisdn, ClassifyFailure(balanceResponse), balanceResponse.Message, balanceResponse.Message);
                 }
             }
             else
             {
-                return GetResponse(msisdn, ResponseType.Notification, WrongInput);
+                return Finish(msisdn, SessionOutcome.InvalidRequest, WrongInput, "unknown menu " + _session.CurrentMenu);
             }
 
         }
 
         private Response Challenge(string msisdn, string template = ChallengeMsg)
         {
+            _session.Challenged = true;
             _session.ChallengeCode = RandomNumberGenerator.GetInt32(1, 10).ToString();
             _session.CurrentMenu = MenuChallenge;
             return GetResponse(msisdn, ResponseType.Prompt, string.Format(template, _session.ChallengeCode));
@@ -190,12 +203,34 @@ namespace easyCheckBalance.Core
         {
             if (_guard.IsBlocklisted(msisdn))
             {
-                return GetResponse(msisdn, ResponseType.Notification, BlocklistedMsg);
+                return Finish(msisdn, SessionOutcome.Blacklisted, BlocklistedMsg);
             }
 
             _guard.IsBlocked(msisdn, out var remaining);
             var minutes = Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes));
-            return GetResponse(msisdn, ResponseType.Notification, string.Format(BlockedMsg, minutes));
+            return Finish(msisdn, SessionOutcome.Blocked, string.Format(BlockedMsg, minutes), $"blocked for {minutes} min");
+        }
+
+        /// <summary>Ends the session: a notification reply that also carries the outcome for statistics.</summary>
+        private Response Finish(string msisdn, string outcome, string message, string detail = null)
+        {
+            var response = GetResponse(msisdn, ResponseType.Notification, message);
+            response.Outcome = outcome;
+            response.Detail = detail;
+            response.Session = _session;
+            return response;
+        }
+
+        private static string ClassifyFailure(easyCheckBalance.Models.DahabResponse<CheckBalanceData> r)
+        {
+            var m = r.Message ?? "";
+            if (r.IsSystemError) return SessionOutcome.PayxUnavailable;
+            if (m.Contains("Wrong PIN", StringComparison.OrdinalIgnoreCase)) return SessionOutcome.WrongPin;
+            if (m.Contains("been blocked", StringComparison.OrdinalIgnoreCase)) return SessionOutcome.AccountLocked;
+            if (m.Contains("will be blocked", StringComparison.OrdinalIgnoreCase)) return SessionOutcome.PinLastAttempt;
+            if (m.Contains("first time", StringComparison.OrdinalIgnoreCase)) return SessionOutcome.FirstLogin;
+            if (m.Contains("No Data Found", StringComparison.OrdinalIgnoreCase)) return SessionOutcome.NotRegistered;
+            return SessionOutcome.Declined;
         }
 
         private Response GetResponse(string msisdn, ResponseType type, string message)

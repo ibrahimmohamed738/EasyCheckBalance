@@ -26,5 +26,22 @@ namespace easyCheckBalance.Core
             Sessions.TryRemove(msisdn, out var session);
             return session;
         }
+
+        /// <summary>Removes and returns sessions whose last prompt got no reply within <paramref name="timeout"/>.</summary>
+        public List<(string Msisdn, Session Session)> RemoveExpired(TimeSpan timeout)
+        {
+            var cutoff = DateTime.UtcNow - timeout;
+            var removed = new List<(string, Session)>();
+            foreach (var kv in Sessions)
+            {
+                // TryRemove(KeyValuePair) only removes it if a newer session hasn't replaced it meanwhile.
+                if (kv.Value.PromptSentUtc < cutoff && Sessions.TryRemove(kv))
+                {
+                    removed.Add((kv.Key, kv.Value));
+                }
+            }
+
+            return removed;
+        }
     }
 }
