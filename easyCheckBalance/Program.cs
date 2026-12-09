@@ -5,6 +5,12 @@ using Serilog;
 
 var builder = Host.CreateApplicationBuilder(args);
 
+// Serilog's own problems (e.g. Seq unreachable, sink not loaded) go to logs/serilog-selflog.txt.
+var selfLogDir = Path.Combine(AppContext.BaseDirectory, "logs");
+Directory.CreateDirectory(selfLogDir);
+var selfLogWriter = TextWriter.Synchronized(new StreamWriter(Path.Combine(selfLogDir, "serilog-selflog.txt"), append: true) { AutoFlush = true });
+Serilog.Debugging.SelfLog.Enable(selfLogWriter);
+
 // Adding serilog 
 Log.Logger = new LoggerConfiguration()
     .ReadFrom
